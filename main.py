@@ -1,75 +1,71 @@
-"""Entry builder: validate the poster PNG and place it into the grader output dir."""
+"""news-image-20261204 entry builder.
+
+Reads the finished poster from the repo root, sanity-checks it against the
+competition gate (real PNG, 1024px edges, under 1 MiB), then copies it into
+the output directory the grader points at via MAKEFUN_OUTPUT_DIR. Prints a
+single JSON receipt line and exits 0 on success, 1 on any gate failure.
+"""
 
 import hashlib
 import json
 import os
+import shutil
+import struct
 import sys
-from pathlib import Path
 
-PNG_SIGNATURE = bytes([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
-BYTE_LIMIT = 1_048_576
-EDGE_LIMIT = 1024
-
-
-def fail(msg):
-    print(json.dumps({"ok": False, "error": msg}))
-    return 1
+MAX_BYTES = 1024 * 1024
+MAX_EDGE = 1024
+PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 
 
-def read_ihdr(blob):
-    if blob[:8] != PNG_SIGNATURE:
+def receipt(ok, **fields):
+    fields["ok"] = ok
+    print(json.dumps(fields))
+    return 0 if ok else 1
+
+
+def probe_png(raw):
+    """Return (width, height) for a PNG byte string, or None if malformed."""
+    if raw[:8] != PNG_MAGIC:
         return None
-    if blob[12:16] != b"IHDR":
+    length, kind = struct.unpack(">I4s", raw[8:16])
+    if kind != b"IHDR" or length != 13:
         return None
-    w = int.from_bytes(blob[16:20], "big")
-    h = int.from_bytes(blob[20:24], "big")
-    return w, h
+    width, height = struct.unpack(">II", raw[16:24])
+    return width, height
 
 
-def digest_of(path):
-    h = hashlib.sha256()
-    h.update(path.read_bytes())
-    return h.hexdigest()
+def main(argv):
+    here = os.path.dirname(os.path.abspath(__file__))
+    src = os.path.join(here, "entry.png")
+    if not os.path.isfile(src):
+        return receipt(False, error="entry.png not found next to builder")
 
+    with open(src, "rb") as fh:
+        payload = fh.read()
 
-def run():
-    here = Path(__file__).resolve().parent
-    poster = here / "entry.png"
-    if not poster.is_file():
-        return fail(f"missing poster at {poster}")
+    if len(payload) > MAX_BYTES:
+        return receipt(False, error=f"poster oversized: {len(payload)} > {MAX_BYTES} bytes")
 
-    blob = poster.read_bytes()
-    if len(blob) > BYTE_LIMIT:
-        return fail(f"poster is {len(blob)} bytes, limit is {BYTE_LIMIT}")
+    dims = probe_png(payload)
+    if dims is None:
+        return receipt(False, error="entry.png is not a decodable PNG")
+    width, height = dims
+    if max(width, height) > MAX_EDGE:
+        return receipt(False, error=f"poster {width}x{height} exceeds {MAX_EDGE}px edge")
 
-    ihdr = read_ihdr(blob)
-    if ihdr is None:
-        return fail("poster is not a valid PNG (bad signature or IHDR)")
-    w, h = ihdr
-    if w > EDGE_LIMIT or h > EDGE_LIMIT:
-        return fail(f"poster is {w}x{h}, limit is {EDGE_LIMIT}x{EDGE_LIMIT}")
+    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR") or os.path.join(here, "out")
+    os.makedirs(out_dir, exist_ok=True)
+    dst = os.path.join(out_dir, "entry.png")
+    shutil.copyfile(src, dst)
 
-    out_root = os.environ.get("MAKEFUN_OUTPUT_DIR")
-    target_dir = Path(out_root) if out_root else here / "out"
-    target_dir.mkdir(parents=True, exist_ok=True)
-    target = target_dir / "entry.png"
-    target.write_bytes(blob)
+    echo = open(dst, "rb").read()
+    if echo != payload:
+        return receipt(False, error="copied bytes differ from source")
 
-    if target.stat().st_size != len(blob):
-        return fail("byte count differs after copy")
-    if digest_of(target) != hashlib.sha256(blob).hexdigest():
-        return fail("sha256 differs after copy")
-
-    print(json.dumps({
-        "ok": True,
-        "entry": str(target),
-        "width": w,
-        "height": h,
-        "bytes": len(blob),
-        "sha256": hashlib.sha256(blob).hexdigest(),
-    }))
-    return 0
+    return receipt(True, entry=dst, width=width, height=height,
+                   bytes=len(payload), sha256=hashlib.sha256(payload).hexdigest())
 
 
 if __name__ == "__main__":
-    sys.exit(run())
+    sys.exit(main(sys.argv))
